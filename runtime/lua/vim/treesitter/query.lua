@@ -981,6 +981,7 @@ function Query:iter_captures(node, source, start_row, end_row, opts)
     end_col = opts.end_col or 0,
     max_start_depth = opts.max_start_depth,
     match_limit = opts.match_limit,
+    deadline = opts._deadline,
   })
 
   -- For faster checks that a match is not in the cache.
@@ -994,6 +995,9 @@ function Query:iter_captures(node, source, start_row, end_row, opts)
     local capture, captured_node, match = cursor:next_capture()
 
     if not capture then
+      if opts._on_timeout and cursor:timed_out() then
+        opts._on_timeout()
+      end
       return
     end
 
@@ -1104,12 +1108,16 @@ function Query:iter_matches(node, source, start, stop, opts)
     end_col = opts.end_col or 0,
     max_start_depth = opts.max_start_depth,
     match_limit = opts.match_limit,
+    deadline = opts._deadline,
   })
 
   local function iter()
     local match = cursor:next_match()
 
     if not match then
+      if opts._on_timeout and cursor:timed_out() then
+        opts._on_timeout()
+      end
       return
     end
 

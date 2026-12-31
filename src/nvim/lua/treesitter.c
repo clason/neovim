@@ -31,6 +31,7 @@
 #include "nvim/map_defs.h"
 #include "nvim/memline.h"
 #include "nvim/memory.h"
+#include "nvim/os/input.h"
 #include "nvim/pos_defs.h"
 #include "nvim/strings.h"
 #include "nvim/types_defs.h"
@@ -62,6 +63,14 @@ typedef struct {
   uint64_t parse_start_time;
   uint64_t timeout_threshold_ns;
 } TSLuaParserCallbackPayload;
+
+/// A query cursor with its options, which tree-sitter keeps a pointer to.
+typedef struct {
+  TSQueryCursor *cursor;
+  TSQueryCursorOptions options;
+  uint64_t deadline;  ///< `os_hrtime()` at which the query halts, or 0.
+  bool halted;
+} TSLuaQueryCursor;
 
 #include "lua/treesitter.c.generated.h"
 
@@ -1395,9 +1404,36 @@ static struct luaL_Reg querycursor_meta[] = {
   { "remove_match", querycursor_remove_match },
   { "next_capture", querycursor_next_capture },
   { "next_match", querycursor_next_match },
+  { "timed_out", querycursor_timed_out },
   { "__gc", querycursor_gc },
   { NULL, NULL }
 };
+
+/// Halts a query at its deadline or, without one, on CTRL-C.
+static bool on_query_progress(TSQueryCursorState *state)
+{
+  TSLuaQueryCursor *ud = state->payload;
+  if (ud->deadline > 0) {
+    ud->halted = os_hrtime() >= ud->deadline;
+  } else {
+    line_breakcheck();
+    ud->halted = got_int;
+  }
+  return ud->halted;
+}
+
+/// Checks whether the query halted. Matches that were finished by then are discarded.
+static bool querycursor_halted(lua_State *L, TSLuaQueryCursor *ud)
+{
+  if (ud->deadline > 0) {
+    // Predicates also take time.
+    ud->halted = ud->halted || os_hrtime() >= ud->deadline;
+  } else if (ud->halted) {
+    got_int = false;
+    luaL_error(L, "Keyboard interrupt");
+  }
+  return ud->halted;
+}
 
 static int tslua_push_querycursor(lua_State *L)
 {
@@ -1443,10 +1479,17 @@ static int tslua_push_querycursor(lua_State *L)
   }
   lua_pop(L, 1);
 
-  ts_query_cursor_exec(cursor, query, node);
+  lua_getfield(L, 3, "deadline");
+  uint64_t deadline = (uint64_t)luaL_optnumber(L, -1, 0);
+  lua_pop(L, 1);
 
-  TSQueryCursor **ud = lua_newuserdata(L, sizeof(*ud));  // [node, query, ..., udata]
-  *ud = cursor;
+  TSLuaQueryCursor *ud = lua_newuserdata(L, sizeof(*ud));  // [node, query, ..., udata]
+  *ud = (TSLuaQueryCursor){
+    .cursor = cursor,
+    .options = { .payload = ud, .progress_callback = on_query_progress },
+    .deadline = deadline,
+  };
+  ts_query_cursor_exec_with_options(cursor, query, node, &ud->options);
   lua_getfield(L, LUA_REGISTRYINDEX, TS_META_QUERYCURSOR);  // [node, query, ..., udata, meta]
   lua_setmetatable(L, -2);  // [node, query, ..., udata]
 
@@ -1459,18 +1502,19 @@ static int tslua_push_querycursor(lua_State *L)
 
 static int querycursor_remove_match(lua_State *L)
 {
-  TSQueryCursor *cursor = querycursor_check(L, 1);
+  TSLuaQueryCursor *ud = querycursor_check(L, 1);
   uint32_t match_id = (uint32_t)luaL_checkinteger(L, 2);
-  ts_query_cursor_remove_match(cursor, match_id);
+  ts_query_cursor_remove_match(ud->cursor, match_id);
   return 0;
 }
 
 static int querycursor_next_capture(lua_State *L)
 {
-  TSQueryCursor *cursor = querycursor_check(L, 1);
+  TSLuaQueryCursor *ud = querycursor_check(L, 1);
   TSQueryMatch match;
   uint32_t capture_index;
-  if (!ts_query_cursor_next_capture(cursor, &match, &capture_index)) {
+  bool found = !ud->halted && ts_query_cursor_next_capture(ud->cursor, &match, &capture_index);
+  if (querycursor_halted(L, ud) || !found) {
     return 0;
   }
 
@@ -1486,10 +1530,11 @@ static int querycursor_next_capture(lua_State *L)
 
 static int querycursor_next_match(lua_State *L)
 {
-  TSQueryCursor *cursor = querycursor_check(L, 1);
+  TSLuaQueryCursor *ud = querycursor_check(L, 1);
 
   TSQueryMatch match;
-  if (!ts_query_cursor_next_match(cursor, &match)) {
+  bool found = !ud->halted && ts_query_cursor_next_match(ud->cursor, &match);
+  if (querycursor_halted(L, ud) || !found) {
     return 0;
   }
 
@@ -1498,17 +1543,22 @@ static int querycursor_next_match(lua_State *L)
   return 1;
 }
 
-static TSQueryCursor *querycursor_check(lua_State *L, int index)
+static int querycursor_timed_out(lua_State *L)
 {
-  TSQueryCursor **ud = luaL_checkudata(L, index, TS_META_QUERYCURSOR);
-  luaL_argcheck(L, *ud, index, "TSQueryCursor expected");
-  return *ud;
+  lua_pushboolean(L, querycursor_check(L, 1)->halted);
+  return 1;
+}
+
+static TSLuaQueryCursor *querycursor_check(lua_State *L, int index)
+{
+  TSLuaQueryCursor *ud = luaL_checkudata(L, index, TS_META_QUERYCURSOR);
+  luaL_argcheck(L, ud->cursor, index, "TSQueryCursor expected");
+  return ud;
 }
 
 static int querycursor_gc(lua_State *L)
 {
-  TSQueryCursor *cursor = querycursor_check(L, 1);
-  ts_query_cursor_delete(cursor);
+  ts_query_cursor_delete(querycursor_check(L, 1)->cursor);
   return 0;
 }
 

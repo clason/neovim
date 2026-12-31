@@ -63,6 +63,7 @@ end
 ---@field next_col integer
 ---@field iter vim.treesitter.highlighter.Iter?
 ---@field highlighter_query vim.treesitter.highlighter.Query
+---@field deadline number? `hrtime()` at which the query halts ('redrawtime')
 
 ---@nodoc
 ---@class vim.treesitter.highlighter
@@ -87,11 +88,27 @@ end
 ---@field private redraw_count integer
 --- A map from window ID to whether we are currently parsing that window asynchronously
 ---@field parsing boolean
+--- Whether 'redrawtime' was exceeded, which disables highlighting until CTRL-L.
+---@field package _timed_out boolean?
 local TSHighlighter = {
   active = {},
 }
 
 TSHighlighter.__index = TSHighlighter
+
+--- Gets the highlighter of {buf}, unless it timed out.
+---@param buf integer
+---@return vim.treesitter.highlighter?
+local function get_active(buf)
+  local self = TSHighlighter.active[buf]
+  return self and not self._timed_out and self or nil
+end
+
+---@return number? # `hrtime()` at which 'redrawtime' is exceeded
+local function get_deadline()
+  local redrawtime = vim.o.redrawtime
+  return redrawtime > 0 and vim.uv.hrtime() + redrawtime * 1000000 or nil
+end
 
 ---@nodoc
 ---
@@ -111,6 +128,7 @@ function TSHighlighter.new(tree, opts)
   local existing = TSHighlighter.active[source]
   if existing then
     if existing.tree == tree then
+      existing:_reset_timeout()
       return existing
     end
     existing:destroy()
@@ -258,11 +276,32 @@ function TSHighlighter:destroy()
   end
 end
 
+---@package
+function TSHighlighter:_on_timeout()
+  if not self._timed_out then
+    self._timed_out = true
+    vim.schedule(function()
+      vim.notify("'redrawtime' exceeded, treesitter highlighting disabled", vim.log.levels.WARN)
+    end)
+  end
+end
+
+---@private
+function TSHighlighter:_reset_timeout()
+  if self._timed_out then
+    self._timed_out = nil
+    self.parsing = false
+    self._conceal_checked = {}
+    api.nvim__redraw({ buf = self.bufnr, valid = false, flush = false })
+  end
+end
+
 ---@param srow integer
 ---@param erow integer exclusive
 ---@private
 function TSHighlighter:prepare_highlight_states(srow, erow)
   self._highlight_states = {}
+  local deadline = get_deadline()
 
   self.tree:for_each_tree(function(tstree, tree)
     if not tstree then
@@ -292,6 +331,7 @@ function TSHighlighter:prepare_highlight_states(srow, erow)
       next_col = 0,
       iter = nil,
       highlighter_query = hl_query,
+      deadline = deadline,
     })
   end)
 end
@@ -458,13 +498,14 @@ local function on_range_impl(
 
       -- TODO(lewis6991): Creating a new iterator loses the cached predicate results for query
       -- matches. Move this logic inside iter_captures() so we can maintain the cache.
-      state.iter = hl_query:iter_captures(
-        root_node,
-        self.bufnr,
-        range_start_row,
-        root_range[3],
-        { start_col = range_start_col, end_col = root_range[4] }
-      )
+      state.iter = hl_query:iter_captures(root_node, self.bufnr, range_start_row, root_range[3], {
+        start_col = range_start_col,
+        end_col = root_range[4],
+        _deadline = state.deadline,
+        _on_timeout = function()
+          self:_on_timeout()
+        end,
+      })
     end
 
     local captures = hl_query.captures
@@ -586,7 +627,7 @@ end
 ---@param er integer
 ---@param ec integer
 function TSHighlighter._on_range(_, _, buf, br, bc, er, ec, _)
-  local self = TSHighlighter.active[buf]
+  local self = get_active(buf)
   if not self then
     return
   end
@@ -599,7 +640,7 @@ end
 ---@param srow integer
 ---@param erow integer
 function TSHighlighter._on_spell_nav(_, _, buf, srow, _, erow, _)
-  local self = TSHighlighter.active[buf]
+  local self = get_active(buf)
   if not self then
     return
   end
@@ -621,7 +662,7 @@ end
 ---@param buf integer
 ---@param row integer
 function TSHighlighter._on_conceal(event, win, buf, row)
-  local self = TSHighlighter.active[buf]
+  local self = get_active(buf)
   local checked = self and self._conceal_checked[row]
   if not self or checked then
     return
@@ -667,7 +708,7 @@ end
 ---@param topline integer
 ---@param botline integer
 function TSHighlighter._on_win(_, _, buf, topline, botline)
-  local self = TSHighlighter.active[buf]
+  local self = get_active(buf)
   if not self then
     return false
   end
@@ -675,8 +716,10 @@ function TSHighlighter._on_win(_, _, buf, topline, botline)
     self.redraw_count = self.redraw_count + 1
     self:prepare_highlight_states(topline, botline)
   else
+    local deadline = get_deadline()
     self:for_each_highlight_state(function(state)
       state.iter = nil
+      state.deadline = deadline
       state.next_row = 0
       state.next_col = 0
     end)
@@ -684,12 +727,22 @@ function TSHighlighter._on_win(_, _, buf, topline, botline)
   return next(self._highlight_states) ~= nil
 end
 
+---@private
+function TSHighlighter._on_clear()
+  for _, win in ipairs(api.nvim_tabpage_list_wins(0)) do
+    local self = TSHighlighter.active[api.nvim_win_get_buf(win)]
+    if self then
+      self:_reset_timeout()
+    end
+  end
+end
+
 function TSHighlighter._on_start()
   local buf_ranges = {} ---@type table<integer, Range[]>
   local buf_conceal = {} ---@type table<integer, boolean>
   for _, win in ipairs(api.nvim_tabpage_list_wins(0)) do
     local buf = api.nvim_win_get_buf(win)
-    if TSHighlighter.active[buf] then
+    if get_active(buf) then
       if not buf_ranges[buf] then
         buf_ranges[buf] = {}
       end
@@ -716,6 +769,9 @@ function TSHighlighter._on_start()
             == highlighter.tree:parse(ranges, function(err, trees)
               -- Do not retry after an error: it skips highlighting in all windows.
               highlighter.parsing = highlighter.parsing or err ~= nil
+              if err == 'TIMEOUT' then
+                highlighter:_on_timeout()
+              end
               if trees and highlighter.parsing and TSHighlighter.active[buf] == highlighter then
                 highlighter.parsing = false
                 api.nvim__redraw({ buf = buf, valid = false, flush = false })
@@ -733,6 +789,7 @@ api.nvim_set_decoration_provider(ns, {
   _on_spell_nav = TSHighlighter._on_spell_nav,
   _on_conceal_line = TSHighlighter._on_conceal,
   _on_conceal = TSHighlighter._on_conceal,
+  _on_clear = TSHighlighter._on_clear,
 })
 
 return TSHighlighter
