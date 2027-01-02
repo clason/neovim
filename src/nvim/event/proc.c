@@ -29,7 +29,7 @@
 
 // Typical upper bound of default pipe and PTY buffer sizes (e.g. 64 KiB on Linux/macOS pipes
 // and FreeBSD PTY TTYBUF_MAX; smaller on Linux/macOS PTYs). #3030
-#define SYSTEM_BUFFER_SIZE (64 * 1024)
+#define SYSTEM_BUF_SIZE (64 * 1024)
 
 /// Externally defined with gcov.
 #ifdef USE_GCOV
@@ -362,12 +362,12 @@ static void flush_stream(Proc *proc, RStream *stream)
     return;
   }
 
-  // An exited process typically can't have more unread output than the system buffer size.
-  // More data means a child keeps writing to the stream, which could block forever. #38014
+  // Logically, an exited process can't have more unread output than the system buf size. Anything
+  // beyond is from its child, which may keep writing (and block us) forever, so drop it. #38014
   const size_t start_bytes = stream->num_bytes;
 
   // Read remaining data.
-  while (!stream->s.closed && stream->num_bytes - start_bytes < SYSTEM_BUFFER_SIZE && !got_int) {
+  while (!stream->s.closed && stream->num_bytes - start_bytes < SYSTEM_BUF_SIZE && !got_int) {
     // Remember number of bytes before polling.
     size_t num_bytes = stream->num_bytes;
 
@@ -387,8 +387,8 @@ static void flush_stream(Proc *proc, RStream *stream)
   }
 
   if (!stream->s.closed && stream->read_cb && !stream->did_eof) {
-    // Stream callback could miss EOF handling if a child keeps the stream
-    // open. But only send EOF if we haven't already.
+    // Stream callback could miss EOF handling if a child keeps the stream open.
+    // Send EOF if we haven't already.
     if (!stream->s.before_close_cb) {
       // Keep reading if before_close_cb (Windows ConPTY) needs to flush the final frame.
       rstream_stop(stream);  // No data after EOF.
