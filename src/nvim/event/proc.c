@@ -134,13 +134,22 @@ int proc_spawn(Proc *proc, bool in, bool out, bool err)
 void proc_teardown(Loop *loop) FUNC_ATTR_NONNULL_ALL
 {
   proc_is_tearing_down = true;
-  for (size_t i = 0; i < kv_size(loop->children); i++) {
+  for (size_t i = kv_size(loop->children); i-- > 0;) {  // Backwards: decref() may remove `proc`.
     Proc *proc = kv_A(loop->children, i);
+    if (proc->events) {
+      // Restore the parent queue: an interrupted jobwait() never returns to do it. #43562
+      multiqueue_move_events(loop->events, proc->events);
+      multiqueue_replace_parent(proc->events, loop->events);
+    }
     if (proc->detach || proc->type == kProcTypePty) {
       // Close handles to process without killing it.
       CREATE_EVENT(loop->events, proc_close_handles, proc);
     } else {
       proc_stop(proc);
+    }
+    // Drop the refs of interrupted proc_wait() calls, they never return to do it. #43562
+    for (; proc->waiters > 0; proc->waiters--) {
+      decref(proc);
     }
   }
 
@@ -163,7 +172,7 @@ void proc_close_streams(Proc *proc) FUNC_ATTR_NONNULL_ALL
 
 /// Synchronously wait for a process to finish
 ///
-/// @param process  Process instance
+/// @param proc     Process instance
 /// @param ms       Time in milliseconds to wait for the process.
 ///                 0 for no wait. -1 to wait until the process quits.
 /// @return Exit code of the process. proc->status will have the same value.
@@ -185,10 +194,11 @@ int proc_wait(Proc *proc, int ms, MultiQueue *events)
   // Increase refcount to stop the exit callback from being called (and possibly
   // freed) before we have a chance to get the status.
   proc->refcount++;
+  proc->waiters++;
   LOOP_PROCESS_EVENTS_UNTIL(proc->loop, events, ms,
                             // Until...
                             got_int                   // interrupted by the user
-                            || proc->refcount == 1);  // job exited
+                            || proc->refcount == proc->waiters);  // job exited
 
   // Assume that a user hitting CTRL-C does not like the current job.  Kill it.
   if (got_int) {
@@ -198,7 +208,7 @@ int proc_wait(Proc *proc, int ms, MultiQueue *events)
       // We can only return if all streams/handles are closed and the job
       // exited.
       LOOP_PROCESS_EVENTS_UNTIL(proc->loop, events, -1,
-                                proc->refcount == 1);
+                                proc->refcount == proc->waiters);
     } else {
       LOOP_PROCESS_EVENTS(proc->loop, events, 0);
     }
@@ -208,15 +218,11 @@ int proc_wait(Proc *proc, int ms, MultiQueue *events)
     }
   }
 
-  if (proc->refcount == 1) {
-    // Job exited, free its resources.
-    decref(proc);
-    if (proc->events) {
-      // decref() created an exit event, process it now.
-      multiqueue_process_events(proc->events);
-    }
-  } else {
-    proc->refcount--;
+  proc->waiters--;
+  decref(proc);
+  if (proc->refcount == 0 && proc->events) {
+    // Job exited. decref() created an exit event, process it now.
+    multiqueue_process_events(proc->events);
   }
 
   return proc->status;
