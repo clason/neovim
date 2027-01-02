@@ -10,19 +10,26 @@ local function osc52(clipboard, contents)
 end
 
 --- @param reg string
---- @return fun(lines: string[])
-function M.copy(reg)
+--- @return fun(text: string)
+function M._copy(reg)
   local clipboard = reg == '+' and 'c' or 'p'
-  return function(lines)
-    local s = table.concat(lines, '\n')
+  return function(text)
     -- The data to be written here can be quite long.
-    vim.api.nvim_ui_send(osc52(clipboard, vim.base64.encode(s)))
+    vim.api.nvim_ui_send(osc52(clipboard, vim.base64.encode(text)))
   end
 end
 
 --- @param reg string
---- @return fun(): string[]|0
-function M.paste(reg)
+--- @return fun(lines: string[])
+function M.copy(reg)
+  return function(lines)
+    M._copy(reg)(table.concat(lines, '\n'))
+  end
+end
+
+--- @param reg string
+--- @return fun(): string?
+function M._paste(reg)
   local clipboard = reg == '+' and 'c' or 'p'
   return function()
     local contents = nil --- @type string?
@@ -63,11 +70,17 @@ function M.paste(reg)
         -- Clear message area
         vim.api.nvim_echo({ { '' } }, false)
       end
-      return 0
     end
+    return contents
+  end
+end
 
-    -- If we get here, contents should be non-nil
-    return vim.split(assert(contents), '\n')
+--- @param reg string
+--- @return fun(): string[]|0
+function M.paste(reg)
+  return function()
+    local text = M._paste(reg)()
+    return text and vim.split(text, '\n') or 0
   end
 end
 
