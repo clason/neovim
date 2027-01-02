@@ -1679,4 +1679,35 @@ describe("'statusline' in floatwin", function()
                                     |
     ]])
   end)
+
+  it('float statusline redraw before its grid is resized #42796', function()
+    exec([[
+      set laststatus=2 mouse=a showcmd showcmdloc=statusline
+      vsplit
+      let g:win = nvim_open_win(nvim_create_buf(0, 1), 0,
+            \ #{relative: 'editor', row: 1, col: 1, width: 10, height: 2})
+      au WinEnter * ++once call nvim_set_option_value('stl', 'click', #{win: g:win})
+    ]])
+    feed('i')
+    api.nvim_input_mouse('left', 'press', '', 0, 5, 25)
+    screen:expect({ any = 'click' })
+    feed('<Esc>')
+    exec([[
+      call nvim_set_current_win(g:win)
+      setlocal stl=
+      au ModeChanged *:v setlocal stl=visual
+      redraw
+    ]])
+    feed('v')
+    screen:expect({ any = 'visual' })
+    feed('<Esc>')
+    exec([[
+      let g:x = 'AAA'
+      setlocal stl=%{g:x}
+      cnoremap <F2> <Cmd>call nvim_win_set_config(0, #{width: 15, height: 1}) <Bar> let g:x = 'BBB' <Bar> redrawstatus!<CR>
+    ]])
+    screen:expect({ any = 'AAA' })
+    feed(':<F2>')
+    screen:expect({ any = 'BBB' })
+  end)
 end)
