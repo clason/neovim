@@ -19,9 +19,11 @@ function M._copy(reg)
   end
 end
 
+--- @deprecated
 --- @param reg string
 --- @return fun(lines: string[])
 function M.copy(reg)
+  vim.deprecate("require('vim.ui.clipboard.osc52').copy()", "g:clipboard = 'osc52'", '0.16')
   return function(lines)
     M._copy(reg)(table.concat(lines, '\n'))
   end
@@ -75,9 +77,11 @@ function M._paste(reg)
   end
 end
 
+--- @deprecated
 --- @param reg string
 --- @return fun(): string[]|0
 function M.paste(reg)
+  vim.deprecate("require('vim.ui.clipboard.osc52').paste()", "g:clipboard = 'osc52'", '0.16')
   return function()
     local text = M._paste(reg)()
     return text and vim.split(text, '\n') or 0

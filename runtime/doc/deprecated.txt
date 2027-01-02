@@ -13,8 +13,17 @@ They should not be used in new scripts, and old scripts should be updated.
 ------------------------------------------------------------------------------
 DEPRECATED IN 0.14					*deprecated-0.14*
 
+LUA
+
+• copy() and paste() in `require('vim.ui.clipboard.osc52')`. Set |g:clipboard|
+  to "osc52" instead. To use OSC 52 only for copying, see |clipboard-osc52|.
+
 VIMSCRIPT
 
+• *provider#clipboard#Call()*		Use |getreg()| and |setreg()| instead.
+• Custom "autoload/provider/clipboard.vim" scripts. Use |g:clipboard| or
+  |vim.os.clipboard| instead.
+• Functions in |g:clipboard|. Use |vim.os.clipboard| instead.
 • msgpack.vim (all msgpack#… functions).		*msgpack.vim-deprecated*
   Use these instead:
 

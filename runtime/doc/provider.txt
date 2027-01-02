@@ -216,9 +216,9 @@ Paste commands are stopped after 10 seconds.
 To use functions instead of shell commands, or to change how text is copied or
 pasted while still using the clipboard tool, see |vim.os.clipboard|.
 
-The values of "copy" and "paste" can also be functions. "copy" gets a list of
-lines and a register type as for |setreg()|. "paste" returns the clipboard as a
-`[lines, regtype]` list.
+DEPRECATED: The values of "copy" and "paste" can also be functions. "copy" gets
+a list of lines and a register type as for |setreg()|. "paste" returns the
+clipboard as a `[lines, regtype]` list.
 
 Example: set to "osc52" to force OSC52, skipping auto-detection of terminal
 support: >vim

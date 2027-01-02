@@ -9,7 +9,9 @@ function! provider#clipboard#CallConfig(method, reg, args) abort
   return call(s:config[a:method][a:reg], a:args)
 endfunction
 
+" Deprecated: use getreg() and setreg() instead.
 function! provider#clipboard#Call(method, args) abort
+  call v:lua.vim.deprecate('provider#clipboard#Call()', 'getreg() or setreg()', '0.16')
   return v:lua.require'vim.os.clipboard'._call(a:method, a:args)
 endfunction
 
