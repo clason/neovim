@@ -139,43 +139,29 @@ jobs:
       - run: cmake --build build --target clang-analyzer
 
   posix:
-    name: ${{ matrix.build.os }} ${{ matrix.build.flavor }} ${{ matrix.build.cc }} ${{ matrix.test }}
+    name: ${{ matrix.os }} ${{ matrix.flavor }} ${{ matrix.cc }} ${{ matrix.flavor == 'asan' && matrix.test || 'test' }}
     strategy:
       fail-fast: false
       matrix:
-        # The `os` field is not needed to differentiate between the different
-        # matrix builds. It is needed to not change the required checks (which
-        # uses jobs names) each time we bump the runner version. It may be
-        # possible to remove if we e.g. start using `-latest` runner versions
-        # or if github introduces a wildcard for required checks in the future.
-        build:
-          [
-            { runner: ubuntu-24.04, os: ubuntu, flavor: asan, cc: clang, flags: -D ENABLE_ASAN_UBSAN=ON },
-            { runner: ubuntu-24.04, os: ubuntu, flavor: tsan, cc: clang, flags: -D ENABLE_TSAN=ON },
-            { runner: ubuntu-24.04, os: ubuntu, flavor: release, cc: gcc, flags: -D CMAKE_BUILD_TYPE=Release -D ENABLE_TRANSLATIONS=ON },
-            { runner: ubuntu-24.04-arm, os: ubuntu, flavor: arm, cc: clang, flags: -D CMAKE_BUILD_TYPE=RelWithDebInfo },
-            { runner: macos-26, os: macos, flavor: arm, cc: clang, flags: -D CMAKE_FIND_FRAMEWORK=NEVER, deps_flags: -D CMAKE_FIND_FRAMEWORK=NEVER },
-            { runner: ubuntu-24.04, os: ubuntu, flavor: puc-lua, cc: gcc, deps_flags: -D USE_BUNDLED_LUAJIT=OFF -D USE_BUNDLED_LUA=ON, flags: -D PREFER_LUA=ON },
-          ]
-        test: [unittest, functionaltest, oldtest]
-        exclude:
-          - test: unittest
-            build: { flavor: tsan }
-          - test: unittest
-            build: { flavor: puc-lua }
-          - test: oldtest
-            build: { flavor: tsan }
-          - test: oldtest
-            build: { runner: ubuntu-24.04-arm }
-    runs-on: ${{ matrix.build.runner }}
+        # The `os` field is only to provide a stable name so we don't need to
+        # change the GH "required checks" whenever we bump the runner version.
+        include:
+          - { flavor: arm,     test: unittest oldtest functionaltest, runner: ubuntu-24.04-arm, os: ubuntu, cc: clang, flags: -D CMAKE_BUILD_TYPE=RelWithDebInfo }
+          - { flavor: arm,     test: unittest oldtest functionaltest, runner: macos-26,         os: macos,  cc: clang, flags: -D CMAKE_FIND_FRAMEWORK=NEVER, deps_flags: -D CMAKE_FIND_FRAMEWORK=NEVER }
+          - { flavor: asan,    test: functionaltest,                  runner: ubuntu-24.04,     os: ubuntu, cc: clang, flags: -D ENABLE_ASAN_UBSAN=ON }
+          - { flavor: asan,    test: unittest oldtest,                runner: ubuntu-24.04,     os: ubuntu, cc: clang, flags: -D ENABLE_ASAN_UBSAN=ON }
+          - { flavor: puc-lua, test: functionaltest,                  runner: ubuntu-24.04,     os: ubuntu, cc: gcc,   flags: -D PREFER_LUA=ON, deps_flags: -D USE_BUNDLED_LUAJIT=OFF -D USE_BUNDLED_LUA=ON }
+          - { flavor: release, test: unittest oldtest functionaltest, runner: ubuntu-24.04,     os: ubuntu, cc: gcc,   flags: -D CMAKE_BUILD_TYPE=Release -D ENABLE_TRANSLATIONS=ON }
+          - { flavor: tsan,    test: functionaltest,                  runner: ubuntu-24.04,     os: ubuntu, cc: clang, flags: -D ENABLE_TSAN=ON }
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     env:
       # The setup action adds this to PATH for neovim-ruby-host.
       BIN_DIR: ${{ github.workspace }}/.deps/bin
-      CC: ${{ matrix.build.cc }}
+      CC: ${{ matrix.cc }}
       # Install and load Ruby gems from the dependency cache.
       GEM_HOME: ${{ github.workspace }}/.deps/ruby
-      NVIM_TEST_INTEG: ${{ matrix.build.flavor == 'release' && '1' || '0' }}
+      NVIM_TEST_INTEG: ${{ matrix.flavor == 'release' && '1' || '0' }}
       # Add cached provider dependencies to Perl's module search path.
       PERL5LIB: ${{ github.workspace }}/.deps/perl5/lib/perl5
     steps:
@@ -190,8 +176,7 @@ jobs:
       - name: Create log dir
         run: mkdir -p "$LOG_DIR"
 
-      - if: ${{ matrix.test != 'unittest' }}
-        name: Set up interpreter packages
+      - name: Set up interpreter packages
         run: |
           echo "Install neovim RubyGem."
           gem install --no-document --bindir "$BIN_DIR" --conservative --pre neovim
@@ -203,12 +188,12 @@ jobs:
         run: git -C runtime ls-files -z '*.vim' '*.ps' '*.dict' '*.py' '*.tutor' '*.awk' '*.sh' '*.bat' > "$RUNNER_TEMP/runtime-files"
 
       - name: Remove .git directory
-        if: ${{ matrix.build.os == 'ubuntu' }}
+        if: ${{ matrix.os == 'ubuntu' }}
         run: cmake -E rm -rf -- .git
 
       - name: Build third-party deps
         env:
-          BUILD_DEPS_FLAGS: ${{ matrix.build.deps_flags }}
+          BUILD_DEPS_FLAGS: ${{ matrix.deps_flags }}
         run: |
           cmake -S cmake.deps --preset ci -D CMAKE_BUILD_TYPE=Debug $BUILD_DEPS_FLAGS
           cmake --build .deps
@@ -217,29 +202,29 @@ jobs:
 
       - name: Build
         env:
-          BUILD_FLAGS: ${{ matrix.build.flags }}
+          BUILD_FLAGS: ${{ matrix.flags }}
         run: |
           cmake --preset ci -D CMAKE_BUILD_TYPE=Debug -D CMAKE_INSTALL_PREFIX:PATH=$INSTALL_PREFIX $BUILD_FLAGS
           cmake --build build
 
-      - if: ${{ matrix.test == 'unittest' }}
+      - if: ${{ contains(matrix.test, 'unittest') }}
         name: unittest
         timeout-minutes: 20
         run: cmake --build build --target unittest
 
-      - if: ${{ matrix.test == 'functionaltest' }}
+      - if: ${{ contains(matrix.test, 'oldtest') }}
+        name: oldtest
+        timeout-minutes: 20
+        run: make -C test/old/testdir NVIM_PRG=$(realpath build)/bin/nvim
+
+      - if: ${{ contains(matrix.test, 'functionaltest') }}
         name: functionaltest
         timeout-minutes: 20
         env:
           # macOS runners have only 3 vCPUs. tsan already saturates CPU at jobs=2.
-          TEST_JOBS: ${{ (matrix.build.os == 'macos' || matrix.build.flavor == 'tsan') && 2 || 3 }}
+          TEST_JOBS: ${{ (matrix.os == 'macos' || matrix.flavor == 'tsan') && 2 || 3 }}
           TEST_TIMEOUT: 600 # Per test-group.
         run: cmake --build build --target functionaltest
-
-      - if: ${{ matrix.test == 'oldtest' }}
-        name: oldtest
-        timeout-minutes: 20
-        run: make -C test/old/testdir NVIM_PRG=$(realpath build)/bin/nvim
 
       - name: Install
         run: |
