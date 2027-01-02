@@ -96,7 +96,7 @@ typedef struct {
   VimState state;
   Terminal *term;
   int save_rd;          ///< saved value of RedrawingDisabled
-  bool close;
+  bool close;           ///< Wipe the terminal buffer after leaving Terminal mode.
   bool got_bsl;         ///< if the last input was <C-\>
   bool got_bsl_o;       ///< if left terminal mode with <c-\><c-o>
   bool cursor_visible;  ///< cursor's current visibility; ensures matched busy_start/stop UI events
@@ -186,8 +186,6 @@ struct terminal {
   bool suspended;
   // program exited
   bool closed;
-  // when true, the terminal's destruction is already enqueued.
-  bool destroy;
 
   // some terminal properties
   int invalid_start, invalid_end;   // invalid rows in Ghostty screen
@@ -216,7 +214,7 @@ struct terminal {
   StringBuilder termrequest_buffer;  ///< Growable array containing unfinished request sequence
   bool termrequest_active;  ///< Inside an OSC, DCS or APC string collected in termrequest_buffer.
 
-  size_t refcount;                  // reference count
+  size_t refcount;  ///< References: channel (see terminal_destroy()), Terminal mode, TermRequest.
 };
 
 static Set(ptr_t) invalidated_terminals = SET_INIT;
@@ -271,7 +269,6 @@ static void emit_termrequest(void **argv)
   term->refcount++;
   apply_autocmds_group(EVENT_TERMREQUEST, NULL, NULL, true, AUGROUP_ALL, buf, curwin, NULL,
                        &DICT_OBJ(data), false);
-  term->refcount--;
   xfree(sequence);
 
   StringBuilder *term_pending_send = term->pending.send;
@@ -284,13 +281,7 @@ static void emit_termrequest(void **argv)
     term->pending.send = term_pending_send;
   }
   xfree(pending_send);
-
-  // Terminal buffer closed during TermRequest in Normal mode: destroy the terminal.
-  // In Terminal mode term->refcount should still be non-zero here.
-  if (term->buf_handle == 0 && !term->refcount) {
-    term->destroy = true;
-    term->opts.close_cb(term->opts.data);
-  }
+  terminal_decref(term);
 }
 
 static void schedule_termrequest(Terminal *term, TermRequestTerminator terminator)
@@ -566,6 +557,7 @@ Terminal *terminal_alloc(buf_T *buf, TerminalOptions opts)
   // Create a new terminal instance and configure it
   Terminal *term = xcalloc(1, sizeof(Terminal));
   term->opts = opts;
+  term->refcount = 1;
 
   // Associate the terminal instance with the new buffer
   term->buf_handle = buf->handle;
@@ -755,7 +747,7 @@ void terminal_close(Terminal **termpp, int status)
   }
 #endif
 
-  if (term->destroy) {  // Destruction already scheduled on the main loop.
+  if (term->buf_handle == 0) {  // Already closed by buf_close_terminal().
     return;
   }
 
@@ -790,18 +782,11 @@ void terminal_close(Terminal **termpp, int status)
     // If this was called by buf_close_terminal() (status is -1), or if exiting, we
     // must inform the buffer the terminal no longer exists so that buf_freeall()
     // won't call buf_close_terminal() again.
-    // If inside Terminal mode event handling, setting buf_handle to 0 also
-    // informs terminal_enter() to call the close callback before returning.
     term->buf_handle = 0;
     if (buf) {
       buf->terminal = NULL;
     }
-    if (!term->refcount) {
-      // Not inside Terminal mode event handling.
-      // We should not wait for the user to press a key.
-      term->destroy = true;
-      term->opts.close_cb(term->opts.data);
-    }
+    term->opts.close_cb(term->opts.data);  // May free `term`.
   } else if (!only_destroy) {
     // Associated channel has been closed and the editor is not exiting.
     // Do not call the close callback now. Wait for the user to press a key.
@@ -1003,6 +988,7 @@ bool terminal_enter(void)
   assert(buf->terminal);  // Should only be called when curbuf has a terminal.
   TerminalState s[1] = { 0 };
   s->term = buf->terminal;
+  s->term->refcount++;  // Don't let autocmds/mappings/events free the terminal.
   s->cursor_visible = true;  // Assume visible; may change via refresh_cursor later.
   Ins.stop_insert_mode = false;
 
@@ -1029,14 +1015,8 @@ bool terminal_enter(void)
   // Don't fire TextChangedT from changes in Normal mode.
   curbuf->b_last_changedtick_i = buf_get_changedtick(curbuf);
 
-  // Don't let autocommands free the terminal now!
-  s->term->refcount++;
   apply_autocmds(EVENT_TERMENTER, NULL, NULL, false, curbuf);
   may_trigger_modechanged();
-  s->term->refcount--;
-  if (s->term->buf_handle == 0) {
-    s->close = true;
-  }
 
   s->state.execute = terminal_execute;
   s->state.check = terminal_check;
@@ -1075,11 +1055,6 @@ bool terminal_enter(void)
   }
   ui_cursor_shape();
 
-  // If we're to close the terminal, don't let TermLeave autocommands free it first!
-  if (s->close) {
-    s->term->refcount++;
-  }
-
   buf_T *term_buf = handle_get_buffer(s->term->buf_handle);
   CtxSwitch cs = { 0 };
   if (term_buf != NULL && term_buf != curbuf) {  // Ensure TermLeave happens in the correct buffer.
@@ -1088,15 +1063,10 @@ bool terminal_enter(void)
   apply_autocmds(EVENT_TERMLEAVE, NULL, NULL, false, curbuf);
   ctx_restore(&cs);
 
-  if (s->close) {
-    s->term->refcount--;
-    const handle_T buf_handle = s->term->buf_handle;  // Callback may free s->term.
-    s->term->destroy = true;
-    s->term->opts.close_cb(s->term->opts.data);
-    if (buf_handle != 0) {
-      do_buffer(DOBUF_WIPE, DOBUF_FIRST, FORWARD, buf_handle, true);
-    }
+  if (s->close && s->term->buf_handle != 0) {
+    do_buffer(DOBUF_WIPE, DOBUF_FIRST, FORWARD, s->term->buf_handle, true);
   }
+  terminal_decref(s->term);
 
   return s->got_bsl_o;
 }
@@ -1137,13 +1107,10 @@ static bool terminal_check_focus(TerminalState *const s)
   if (s->term != curbuf->terminal) {
     // Active terminal changed, flush terminal's cursor state to the UI.
     terminal_focus(s->term, false);
-    if (s->close) {
-      s->term->destroy = true;
-      s->term->opts.close_cb(s->term->opts.data);
-      s->close = false;
-    }
+    terminal_decref(s->term);
 
     s->term = curbuf->terminal;
+    s->term->refcount++;
     s->term->pending.cursor = true;
     invalidate_terminal(s->term, -1, -1);
     terminal_focus(s->term, true);
@@ -1161,7 +1128,7 @@ static int terminal_check(VimState *state)
   TerminalState *const s = (TerminalState *)state;
 
   // Shouldn't reach here when pressing a key to close the terminal buffer.
-  assert(!s->close || (s->term->buf_handle == 0 && s->term != curbuf->terminal));
+  assert(!s->close);
 
   if (Ins.stop_insert_mode || !terminal_check_focus(s)) {
     return 0;
@@ -1173,18 +1140,12 @@ static int terminal_check(VimState *state)
   terminal_check_cursor();
   validate_cursor(curwin);
 
-  // Don't let autocommands free the terminal from under our fingers.
-  s->term->refcount++;
   if (has_event(EVENT_TEXTCHANGEDT)
       && curbuf->b_last_changedtick_i != buf_get_changedtick(curbuf)) {
     apply_autocmds(EVENT_TEXTCHANGEDT, NULL, NULL, false, curbuf);
     curbuf->b_last_changedtick_i = buf_get_changedtick(curbuf);
   }
   may_trigger_win_scrolled_resized();
-  s->term->refcount--;
-  if (s->term->buf_handle == 0) {
-    s->close = true;
-  }
 
   // Autocommands above may have changed focus, scrolled, or moved the cursor.
   if (!terminal_check_focus(s)) {
@@ -1251,21 +1212,15 @@ static int terminal_execute(VimState *state, int key)
     break;
 
   case K_EVENT:
+    state_handle_k_event(false);
+    break;
+
   case K_COMMAND:
+    do_cmdline(NULL, getcmdkeycmd, NULL, 0);
+    break;
+
   case K_LUA:
-    // We cannot let an event or mapping free the terminal yet. It is still needed.
-    s->term->refcount++;
-    if (mod_key == K_EVENT) {
-      state_handle_k_event(false);
-    } else if (mod_key == K_COMMAND) {
-      do_cmdline(NULL, getcmdkeycmd, NULL, 0);
-    } else {
-      map_execute_lua(false, false);
-    }
-    s->term->refcount--;
-    if (s->term->buf_handle == 0) {
-      s->close = true;
-    }
+    map_execute_lua(false, false);
     break;
 
   case K_IGNORE:
@@ -1311,8 +1266,8 @@ static int terminal_execute(VimState *state, int key)
   return 1;
 }
 
-/// Frees the given Terminal structure and sets the caller storage to NULL (in the spirit of
-/// XFREE_CLEAR).
+/// Drops the channel's reference to the terminal (which may free it), and sets the caller storage
+/// to NULL.
 void terminal_destroy(Terminal **termpp)
   FUNC_ATTR_NONNULL_ALL
 {
@@ -1322,27 +1277,35 @@ void terminal_destroy(Terminal **termpp)
     term->buf_handle = 0;
     buf->terminal = NULL;
   }
+  *termpp = NULL;
+  terminal_decref(term);
+}
 
-  if (!term->refcount) {
-    flush_refresh(term);
-    kv_destroy(term->termrequest_buffer);
-    // Deferred events free their data when they see the terminal is gone.
-    multiqueue_move_events(main_loop.events, term->pending.events);
-    multiqueue_free(term->pending.events);
-    ghostty_mouse_event_free(term->ghostty_mouse_event);
-    ghostty_mouse_encoder_free(term->ghostty_mouse_encoder);
-    ghostty_key_event_free(term->ghostty_key_event);
-    ghostty_key_encoder_free(term->ghostty_key_encoder);
-    ghostty_render_state_row_cells_free(term->ghostty_render_row_cells);
-    ghostty_render_state_row_iterator_free(term->ghostty_render_row_iterator);
-    ghostty_render_state_free(term->ghostty_render_state);
-    for (size_t i = 0; i < ARRAY_SIZE(term->scrollback_anchors); i++) {
-      ghostty_tracked_grid_ref_free(term->scrollback_anchors[i].ref);
-    }
-    ghostty_terminal_free(term->ghostty);
-    xfree(term);
-    *termpp = NULL;  // coverity[dead-store]
+static void terminal_decref(Terminal *term)
+  FUNC_ATTR_NONNULL_ALL
+{
+  assert(term->refcount > 0);
+  if (--term->refcount > 0) {
+    return;
   }
+
+  flush_refresh(term);
+  kv_destroy(term->termrequest_buffer);
+  // Deferred events free their data when they see the terminal is gone.
+  multiqueue_move_events(main_loop.events, term->pending.events);
+  multiqueue_free(term->pending.events);
+  ghostty_mouse_event_free(term->ghostty_mouse_event);
+  ghostty_mouse_encoder_free(term->ghostty_mouse_encoder);
+  ghostty_key_event_free(term->ghostty_key_event);
+  ghostty_key_encoder_free(term->ghostty_key_encoder);
+  ghostty_render_state_row_cells_free(term->ghostty_render_row_cells);
+  ghostty_render_state_row_iterator_free(term->ghostty_render_row_iterator);
+  ghostty_render_state_free(term->ghostty_render_state);
+  for (size_t i = 0; i < ARRAY_SIZE(term->scrollback_anchors); i++) {
+    ghostty_tracked_grid_ref_free(term->scrollback_anchors[i].ref);
+  }
+  ghostty_terminal_free(term->ghostty);
+  xfree(term);
 }
 
 static void terminal_send(Terminal *term, const char *data, size_t size)

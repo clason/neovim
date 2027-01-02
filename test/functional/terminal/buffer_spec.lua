@@ -1008,39 +1008,37 @@ describe(':terminal buffer', function()
 
   it('deleting terminal from terminal-mode mapping #43489', function()
     local first_buf = api.nvim_get_current_buf()
-    for _, use_lua in ipairs({ true, false }) do
-      local second_buf = exec_lua(function(is_lua)
-        _G.mapping_done = false
+    local function test_delete(use_lua, use_job)
+      local second_buf = exec_lua(function(prg)
+        _G.status = nil
         vim.cmd('tabnew')
-        vim.api.nvim_open_term(0, {})
-        if is_lua then
-          vim.keymap.set('t', '<F2>', function()
-            vim.api.nvim_buf_delete(0, { force = true })
-            vim.wait(100)
-            _G.mapping_done = true
-          end)
-        else
-          vim.keymap.set(
-            't',
-            '<F2>',
-            '<Cmd>lua vim.api.nvim_buf_delete(0, { force = true });'
-              .. ' vim.wait(100); _G.mapping_done = true<CR>'
-          )
+        local job = use_job and vim.fn.jobstart({ prg, 'HOLD' }, { term = true })
+          or vim.api.nvim_open_term(0, {})
+        function _G.delete_term()
+          vim.api.nvim_buf_delete(0, { force = true })
+          local status = use_job and vim.fn.jobwait({ job }, 5000)[1] or 0 -- Job is stopped.
+          vim.wait(50) -- Process events, which may free the terminal.
+          _G.status = status
         end
+        vim.keymap.set('t', '<F2>', use_lua and _G.delete_term or '<Cmd>lua delete_term()<CR>')
         return vim.api.nvim_get_current_buf()
-      end, use_lua)
+      end, testprg('shell-test'))
       command('startinsert')
       eq('t', fn.mode(1))
       feed('<F2>')
-      retry(nil, 2000, function()
-        eq(true, exec_lua('return _G.mapping_done'))
+      retry(nil, 6000, function()
+        neq(vim.NIL, exec_lua('return _G.status'))
       end)
-      -- Wait for the next terminal_check()/terminal_check_focus() iteration.
-      poke_eventloop()
+      neq(-1, exec_lua('return _G.status'))
+      poke_eventloop() -- Wait for the next terminal_check().
       eq(false, api.nvim_buf_is_valid(second_buf))
       eq(first_buf, api.nvim_get_current_buf())
       assert_alive()
     end
+    test_delete(false, false)
+    test_delete(true, false)
+    test_delete(false, true)
+    test_delete(true, true)
   end)
 
   it('reports color scheme queries', function()

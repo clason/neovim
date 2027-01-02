@@ -1020,6 +1020,29 @@ describe('jobs', function()
         eq({ 'notification', 'wait', { { -1 } } }, next_msg())
       end)
 
+      it('respects timeout if job is stopped but still running', function()
+        skip(is_os('win'), 'N/A: requires sh')
+        local status, elapsed = unpack(exec_lua(function()
+          local ready = false
+          local job = vim.fn.jobstart({ 'sh', '-c', "trap '' TERM; echo ready; exec sleep 10" }, {
+            on_stdout = function()
+              ready = true
+            end,
+          })
+          vim.wait(5000, function()
+            return ready
+          end)
+          vim.fn.jobstop(job)
+          local start = vim.uv.hrtime()
+          local status = { vim.fn.jobwait({ job }, 0)[1], vim.fn.jobwait({ job }, 10)[1] }
+          local elapsed = (vim.uv.hrtime() - start) / 1e6
+          table.insert(status, vim.fn.jobwait({ job })[1]) -- Killed after KILL_TIMEOUT_MS.
+          return { status, elapsed }
+        end))
+        eq({ -1, -1, -3 }, status)
+        ok(elapsed < 1000, '<1000', elapsed)
+      end)
+
       it('can pass 0 to check if a job exists', function()
         source([[
         let g:jobs = has('win32') ? [

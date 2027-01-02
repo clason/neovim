@@ -3593,6 +3593,8 @@ static void f_jobwait(typval_T *argvars, typval_T *rettv, EvalFuncData fptr)
   Channel **jobs = xcalloc((size_t)tv_list_len(args), sizeof(*jobs));
   MultiQueue *waiting_jobs = multiqueue_new(loop_on_put, &main_loop);
 
+  const uint64_t start = os_hrtime();
+
   // Validate, prepare jobs for waiting.
   int i = 0;
   TV_LIST_ITER_CONST(args, arg, {
@@ -3601,28 +3603,24 @@ static void f_jobwait(typval_T *argvars, typval_T *rettv, EvalFuncData fptr)
         || !(chan = find_channel((uint64_t)TV_LIST_ITEM_TV(arg)->vval.v_number))
         || chan->streamtype != kChannelStreamProc) {
       jobs[i] = NULL;  // Invalid job.
-    } else if (proc_is_stopped(&chan->stream.proc)) {
-      // Job is stopped but not fully destroyed.
+    } else if (chan->stream.proc.status >= 0) {
+      // Job exited but is not fully destroyed.
       // Ensure all callbacks on its event queue are executed. #15402
       proc_wait(&chan->stream.proc, -1, NULL);
       jobs[i] = NULL;  // Invalid job.
     } else {
       jobs[i] = chan;
       channel_incref(chan);
-      if (chan->stream.proc.status < 0) {
-        // Flush any events in the job's queue before temporarily replacing it.
-        multiqueue_process_events(chan->events);
-        multiqueue_replace_parent(chan->events, waiting_jobs);
-      }
+      // Flush any events in the job's queue before temporarily replacing it.
+      multiqueue_process_events(chan->events);
+      multiqueue_replace_parent(chan->events, waiting_jobs);
     }
     i++;
   });
 
   int timeout = -1;
-  uint64_t start = 0;
   if (argvars[1].v_type == VAR_NUMBER && argvars[1].vval.v_number >= 0) {
     timeout = (int)argvars[1].vval.v_number;
-    start = os_hrtime();
   }
   int remaining = timeout;
 
@@ -3655,7 +3653,7 @@ static void f_jobwait(typval_T *argvars, typval_T *rettv, EvalFuncData fptr)
   // For each job:
   //  * Restore its parent queue if the job is still alive.
   //  * Append its status to the output list, or:
-  //       -3 for "invalid job id"
+  //       -3 for "invalid job id", or job that was already stopped before jobwait()
   //       -2 for "interrupted" (user hit CTRL-C)
   //       -1 for jobs that were skipped or timed out
   for (i = 0; i < tv_list_len(args); i++) {
@@ -3666,7 +3664,9 @@ static void f_jobwait(typval_T *argvars, typval_T *rettv, EvalFuncData fptr)
     multiqueue_process_events(jobs[i]->events);
     multiqueue_replace_parent(jobs[i]->events, main_loop.events);
 
-    tv_list_append_number(rv, jobs[i]->stream.proc.status);
+    Proc *proc = &jobs[i]->stream.proc;
+    bool was_stopped = proc->stopped_time != 0 && proc->stopped_time < start;
+    tv_list_append_number(rv, was_stopped && proc->status >= 0 ? -3 : proc->status);
     channel_decref(jobs[i]);
   }
 

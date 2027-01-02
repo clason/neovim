@@ -1249,6 +1249,7 @@ static void term_close(void *data)
   terminal_destroy(&chan->term);
   api_free_luaref(chan->stream.internal.cb);
   chan->stream.internal.cb = LUA_NOREF;
+  chan->stream.internal.closed = true;
   channel_decref(chan);
 }
 

@@ -45,6 +45,21 @@ describe('terminal channel is closed and later released if', function()
     eq(chans - 1, eval('len(nvim_list_chans())'))
   end)
 
+  it('opened by nvim_open_term(), and deleted during or before chanclose()', function()
+    local chans = eval('len(nvim_list_chans())')
+    -- Process events, which may free the channel.
+    command('autocmd TermClose * ++once bwipeout! | sleep 10m')
+    command('call chanclose(nvim_open_term(0, {}))')
+    eq(chans, eval('len(nvim_list_chans())'))
+
+    command('autocmd ChanClose * sleep 10m | let g:info = nvim_get_chan_info(g:id)')
+    command('let id = nvim_open_term(0, {}) | bwipeout! | call chanclose(id)')
+    t.retry(nil, 1000, function()
+      eq(eval('g:id'), eval('g:info.id')) -- Not released during ChanClose.
+      eq(chans, eval('len(nvim_list_chans())'))
+    end)
+  end)
+
   it('opened by nvim_open_term(), closed by chanclose(), and deleted by pressing a key', function()
     command('let id = nvim_open_term(0, {})')
     local chans = eval('len(nvim_list_chans())')

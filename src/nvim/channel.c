@@ -189,9 +189,9 @@ bool channel_close(uint64_t id, ChannelPart part, const char **error)
       api_free_luaref(chan->stream.internal.cb);
       chan->stream.internal.cb = LUA_NOREF;
       chan->stream.internal.closed = true;
-      terminal_close(&chan->term, 0);
-      chan->exit_status = 0;
-    } else {
+      terminal_close(&chan->term, 0);  // May free `chan`.
+    } else if (!chan->stream.internal.closed) {
+      chan->stream.internal.closed = true;
       channel_decref(chan);
     }
     break;
