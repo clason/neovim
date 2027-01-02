@@ -21,6 +21,8 @@ LUA
 VIMSCRIPT
 
 • *provider#clipboard#Call()*		Use |getreg()| and |setreg()| instead.
+• *provider#clipboard#Executable()*	Use |vim.os.clipboard.get_tool()| instead.
+• *provider#clipboard#Error()*		Use |vim.os.clipboard.get_tool()| instead.
 • Custom "autoload/provider/clipboard.vim" scripts. Use |g:clipboard| or
   |vim.os.clipboard| instead.
 • Functions in |g:clipboard|. Use |vim.os.clipboard| instead.

@@ -4734,6 +4734,18 @@ vim.os.clipboard.get({reg})                           *vim.os.clipboard.get()*
         • {regtype}? (`string`) "v", "V" or "b" as for |setreg()|. By default,
           "V" if the text ends with a newline, else "v".
 
+vim.os.clipboard.get_tool()                      *vim.os.clipboard.get_tool()*
+    Gets the name of the |clipboard-tool| which Nvim uses.
+
+    To use another tool after |g:clipboard| was changed, see
+    |provider-reload|.
+
+    Return (multiple): ~
+      • (`string?`) name Name as shown by |:checkhealth|, e.g. "pbcopy" or
+        "OSC 52". If the clipboard functions were replaced and there is no
+        tool: "vim.os.clipboard".
+      • (`string?`) err Reason, if the clipboard is not available.
+
 vim.os.clipboard.set({reg}, {text}, {opts})           *vim.os.clipboard.set()*
     Copies text to the clipboard.
 

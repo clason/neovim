@@ -15,11 +15,15 @@ function! provider#clipboard#Call(method, args) abort
   return v:lua.require'vim.os.clipboard'._call(a:method, a:args)
 endfunction
 
+" Deprecated: use vim.os.clipboard.get_tool() instead.
 function! provider#clipboard#Executable() abort
+  call v:lua.vim.deprecate('provider#clipboard#Executable()', 'vim.os.clipboard.get_tool()', '0.16')
   return v:lua.require'vim.os.clipboard'._detect()
 endfunction
 
+" Deprecated: use vim.os.clipboard.get_tool() instead.
 function! provider#clipboard#Error() abort
+  call v:lua.vim.deprecate('provider#clipboard#Error()', 'vim.os.clipboard.get_tool()', '0.16')
   return luaeval("select(2, require('vim.os.clipboard')._detect())")
 endfunction
 

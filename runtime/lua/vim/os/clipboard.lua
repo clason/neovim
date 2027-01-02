@@ -37,6 +37,7 @@ local M = {}
 --- @field job? integer Copy command.
 
 local tool --- @type vim.os.clipboard.Tool|false|nil False if there is none, nil if not loaded.
+local tool_err --- @type string? Why there is no tool.
 local selections = {} --- @type table<string, vim.os.clipboard.Selection>
 local last_error --- @type string?
 
@@ -474,13 +475,28 @@ end
 
 local builtin = { get = M.get, set = M.set }
 
+--- Gets the name of the |clipboard-tool| which Nvim uses.
+---
+--- To use another tool after |g:clipboard| was changed, see |provider-reload|.
+---
+--- @return string? name Name as shown by |:checkhealth|, e.g. "pbcopy" or "OSC 52". If the clipboard
+---                      functions were replaced and there is no tool: "vim.os.clipboard".
+--- @return string? err Reason, if the clipboard is not available.
+function M.get_tool()
+  local t = load_tool()
+  if vim.fn.has('clipboard') == 0 then
+    return nil, tool_err or 'clipboard: disabled by g:loaded_clipboard_provider'
+  end
+  return t and t.name or 'vim.os.clipboard'
+end
+
 --- Chooses the clipboard tool.
 ---
 --- @return string name Name of the tool, or empty if there is none.
 --- @return string err
 function M._detect()
   local config = vim.g.clipboard
-  local err = 'clipboard: No clipboard tool. :help clipboard'
+  local err = 'clipboard: no clipboard tool found'
   -- g:clipboard=false explicitly opts in to the builtin tools.
   if config == nil or config == false then
     config = find_builtin()
@@ -488,11 +504,13 @@ function M._detect()
     err = 'clipboard: invalid g:clipboard'
   end
   set_tool(from_config(config) or false)
+  tool_err = nil
   if tool then
     return tool.name, ''
   elseif M.get ~= builtin.get and M.set ~= builtin.set then
     return 'vim.os.clipboard', ''
   end
+  tool_err = err
   return '', err
 end
 

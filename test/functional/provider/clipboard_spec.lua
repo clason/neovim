@@ -342,6 +342,19 @@ describe('clipboard', function()
       t.matches('text: expected string, got table', t.pcall_err(set_get, { 'a' }))
     end)
 
+    it('get_tool()', function()
+      local function get_tool(cmd)
+        command(cmd)
+        return n.exec_lua('return { vim.os.clipboard.get_tool() }')
+      end
+      local disabled = 'clipboard: disabled by g:loaded_clipboard_provider'
+      local invalid = 'clipboard: invalid g:clipboard'
+      eq({ vim.NIL, disabled }, get_tool('let g:loaded_clipboard_provider = 0'))
+      eq({ vim.NIL, invalid }, get_tool('let g:clipboard = "bogus" | ' .. reload))
+      eq({ vim.NIL, invalid }, get_tool('let g:clipboard = "pbcopy"')) -- Not reloaded.
+      eq({ 'pbcopy' }, get_tool(reload))
+    end)
+
     it('functions can be replaced', function()
       -- Calls set() for both registers, also if the tool uses the same command for them.
       command('let g:clipboard = "pbcopy" | set clipboard=unnamed,unnamedplus')
@@ -368,6 +381,7 @@ describe('clipboard', function()
       -- There is no tool.
       command('let g:clipboard = "bogus" | ' .. reload)
       eq(1, eval([[has('clipboard')]]))
+      eq('vim.os.clipboard', n.exec_lua('return vim.os.clipboard.get_tool()'))
 
       n.exec_lua([[_G.copied['+'] = { { 'not text' } }]])
       t.matches('provider returned invalid data', t.pcall_err(command, 'echo @+'))

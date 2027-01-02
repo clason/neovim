@@ -40,6 +40,7 @@ LSP
 LUA
 
 • |vim.os.clipboard| functions can be replaced to customize the |clipboard|.
+• |vim.os.clipboard.get_tool()| gets the name of the |clipboard-tool|.
 
 OPTIONS
 
